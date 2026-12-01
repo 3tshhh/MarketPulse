@@ -27,6 +27,10 @@ class Hive:
     def _connect(self):
         self.conn = hive.Connection(host=HOST, port=PORT, username=USER, database=DB, auth="NONE")
         cur = self.conn.cursor()
+        try:   # stop runaway (LLM-written) queries; Hive 4 setting, ignored if unknown
+            cur.execute("SET hive.query.timeout.seconds=90s")
+        except Exception:  # noqa: BLE001
+            pass
         # Tez is slow to start per session; pay it once, here.
         cur.execute("SELECT count(*) FROM candles_1m WHERE dt = '1970-01-01'")
         cur.fetchall()

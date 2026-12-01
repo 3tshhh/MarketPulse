@@ -3,3 +3,4 @@ plotly==5.24.1
 pandas==2.2.3
 confluent-kafka==2.6.1
 pyhive[hive_pure_sasl]==0.7.0
+openai==1.57.0

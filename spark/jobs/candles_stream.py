@@ -45,6 +45,11 @@ spark = (
     # State lives in RocksDB off-heap instead of the JVM heap: safer on a 2 GB executor.
     .config("spark.sql.streaming.stateStore.providerClass",
             "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider")
+    # Step 7: Airflow compacts closed days with Hive (INSERT OVERWRITE), which replaces the small files
+    # that the candles sink's _spark_metadata log still lists. Readers that go through that log skip the
+    # missing files instead of failing. Scoring reads today's partitions (and yesterday's until ~01:05 UTC);
+    # compaction runs at 02:30 UTC on closed days only, so in normal operation nothing is skipped.
+    .config("spark.sql.files.ignoreMissingFiles", "true")
     .getOrCreate()
 )
 spark.sparkContext.setLogLevel("WARN")

@@ -104,6 +104,47 @@ AS SELECT detected_minute, symbol, direction, price_change_pct, z_score, volume_
    ) t
    WHERE rn = 1;
 
+-- ---------------------------------------------------------------- step 7 (written by Airflow)
+-- Gold layer: one row per coin per UTC day, built every night from candles_1m + anomaly_events.
+CREATE EXTERNAL TABLE IF NOT EXISTS daily_summary (
+  symbol               STRING    COMMENT 'Binance spot pair, e.g. BTCUSDT',
+  open                 DOUBLE    COMMENT 'First price of the UTC day = open of the first candle (USDT)',
+  close                DOUBLE    COMMENT 'Last price of the UTC day = close of the last candle (USDT)',
+  high                 DOUBLE    COMMENT 'Highest price of the day (USDT)',
+  low                  DOUBLE    COMMENT 'Lowest price of the day (USDT)',
+  change_pct           DOUBLE    COMMENT 'Price change over the day in percent = 100 * (close - open) / open',
+  volume               DOUBLE    COMMENT 'Traded quantity over the day in base asset units',
+  quote_volume         DOUBLE    COMMENT 'USDT traded over the day. Use this to compare activity across coins',
+  trade_count          BIGINT    COMMENT 'Individual trades over the day',
+  minutes_traded       INT       COMMENT 'Minutes with at least one trade (at most 1440)',
+  complete_minutes_pct DOUBLE    COMMENT 'Percent of traded minutes with no missing trades (agg_id contiguous inside the minute)',
+  max_1m_move_pct      DOUBLE    COMMENT 'Largest open-to-close move inside one minute, percent',
+  anomaly_count        INT       COMMENT 'Anomalies detected for this coin that day (coin and market scope)',
+  coin_anomaly_count   INT       COMMENT 'Anomalies where this coin moved on its own (scope = coin)',
+  built_at             TIMESTAMP COMMENT 'Technical: when Airflow built the row'
+)
+COMMENT 'Daily summary per coin (gold table), built nightly by Airflow. The current day appears after the next nightly run'
+PARTITIONED BY (dt STRING COMMENT 'UTC date yyyy-MM-dd')
+STORED AS PARQUET
+LOCATION 'hdfs://namenode:8020/marketpulse/gold/daily_summary'
+TBLPROPERTIES ('parquet.compression'='SNAPPY');
+
+-- Data-quality results: one row per check per UTC day (status pass / warn / fail).
+CREATE EXTERNAL TABLE IF NOT EXISTS dq_results (
+  check_name  STRING    COMMENT 'Name of the check, e.g. candles_minute_coverage_pct',
+  layer       STRING    COMMENT 'raw, candles or anomalies',
+  value       DOUBLE    COMMENT 'Measured value',
+  threshold   STRING    COMMENT 'Condition for pass, e.g. >= 95',
+  status      STRING    COMMENT 'pass, warn (recorded, pipeline continues) or fail (pipeline stops)',
+  details     STRING    COMMENT 'Plain-English explanation',
+  checked_at  TIMESTAMP COMMENT 'When Airflow ran the check'
+)
+COMMENT 'Nightly data-quality check results written by Airflow'
+PARTITIONED BY (dt STRING COMMENT 'UTC date yyyy-MM-dd that was checked')
+STORED AS PARQUET
+LOCATION 'hdfs://namenode:8020/marketpulse/quality/dq_results'
+TBLPROPERTIES ('parquet.compression'='SNAPPY');
+
 -- Register partitions that already exist on HDFS. New ones are found by the metastore's
 -- partition discovery task (every 2 min); MSCK is also the manual fallback.
 MSCK REPAIR TABLE candles_1m;

@@ -35,6 +35,8 @@ SETTLE_MIN = 4
 spark = (SparkSession.builder.appName("verify-candles")
          .config("spark.sql.session.timeZone", "UTC")
          .config("spark.sql.shuffle.partitions", "4")
+         # compacted days (step 7) are no longer the files the sink log lists; this check reads recent minutes
+         .config("spark.sql.files.ignoreMissingFiles", "true")
          .getOrCreate())
 spark.sparkContext.setLogLevel("WARN")
 

@@ -1,9 +1,9 @@
-__pycache__/
-*.pyc
-.venv/
-.idea/
-.vscode/
-data/
 *.log
-docker-compose.override.yml
+*.pyc
 .env
+.idea/
+.venv/
+.vscode/
+__pycache__/
+data/
+docker-compose.override.yml

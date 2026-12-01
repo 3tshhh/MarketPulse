@@ -3,11 +3,11 @@
 #   Step 2: namenode, datanode, hdfs-init, spark-master, spark-worker, spark-candles
 #   Step 3: postgres, hive-metastore, hiveserver2, hive-init
 #   Step 5: streamlit (dashboard)
-# Later: airflow.
+#   Step 7: airflow-db-init, airflow (nightly maintenance DAG)
 #
 # Host ports: 29092 Kafka | 9870 HDFS UI | 8080 Spark master UI | 8081 Spark worker UI | 4040 candles job UI
-#             10000 HiveServer2 JDBC | 10002 HiveServer2 UI | 8501 dashboard
-# (Airflow will go on 8088 later because 8080 is taken.)
+#             10000 HiveServer2 JDBC | 10002 HiveServer2 UI | 8501 dashboard | 8088 Airflow UI
+# (Airflow listens on 8080 inside its container; 8080 on the host is the Spark master UI.)
 
 name: marketpulse
 
@@ -344,9 +344,77 @@ services:
       HIVE_PORT: "10000"
       HIVE_USER: analyst
       TZ: UTC
+      # step 6: AI analyst (OpenAI-compatible API; default Groq free tier + gpt-oss)
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.groq.com/openai/v1}
+      LLM_SQL_MODEL: ${LLM_SQL_MODEL:-openai/gpt-oss-120b}
+      LLM_SUMMARY_MODEL: ${LLM_SUMMARY_MODEL:-openai/gpt-oss-20b}
+      EVAL_OUT: /data/eval
+    volumes:
+      - ./data/eval:/data/eval         # evaluation results land in the repo folder (git-ignored)
     ports:
       - "8501:8501"
     mem_limit: 768m
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- step 7: Airflow
+  # Airflow keeps its own metadata in a separate database `airflow` on the existing Postgres.
+  # Postgres only runs init scripts on an empty volume, so this one-shot creates the database if missing.
+  airflow-db-init:
+    image: postgres:16-alpine
+    container_name: airflow-db-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${HIVE_DB_PASSWORD:-hive_dev_pw}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        psql -h postgres -U hive -d metastore_db -tAc "SELECT 1 FROM pg_database WHERE datname = 'airflow'" | grep -q 1 \
+          || psql -h postgres -U hive -d metastore_db -c "CREATE DATABASE airflow"
+        echo "airflow database ready"
+    restart: "no"
+
+  airflow:
+    build: ./airflow
+    image: marketpulse-airflow:3.1.7
+    container_name: airflow
+    hostname: airflow
+    # standalone = scheduler + DAG processor + API server (UI) + triggerer in one container.
+    # Right size for one node and one daily DAG; production would run them as separate services.
+    command: ["standalone"]
+    depends_on:
+      airflow-db-init:
+        condition: service_completed_successfully
+      hiveserver2:
+        condition: service_started
+    environment:
+      TZ: UTC
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://hive:${HIVE_DB_PASSWORD:-hive_dev_pw}@postgres:5432/airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: utc
+      AIRFLOW__CORE__PARALLELISM: "4"
+      # DEV ONLY: no login page, every visitor is admin (same stance as HiveServer2 auth NONE).
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "True"
+      # Fixed secrets so tokens stay valid across restarts. DEV defaults; override in .env.
+      AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:-marketpulse-dev-jwt-secret}
+      AIRFLOW__API__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-marketpulse-dev-secret-key}
+      # used by the DAG code (airflow/dags/mp_*.py)
+      HIVE_HOST: hiveserver2
+      HIVE_PORT: "10000"
+      HIVE_USER: airflow
+      WEBHDFS_URL: http://namenode:9870/webhdfs/v1
+      LAKE_ROOT: /marketpulse
+      EXPECTED_SYMBOLS: "40"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - airflow-logs:/opt/airflow/logs
+    ports:
+      - "8088:8080"
+    mem_limit: 2g
     restart: unless-stopped
 
 volumes:
@@ -354,3 +422,4 @@ volumes:
   hdfs-name:
   hdfs-data:
   pg-data:
+  airflow-logs:

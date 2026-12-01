@@ -639,5 +639,155 @@ docker-compose.yml                       + streamlit (8501, 768 MB)
 | Prices formatted per magnitude (0.00000345, 60,032.23); volumes as $42.37M | Hive/Kafka give raw doubles (BUILD_LOG 3.8 display finding) |
 | Time zone switch UTC / Africa/Cairo, storage stays UTC | Users think in local time; data stays unambiguous |
 
-### 5.3 Results
-_Pending first run._
+### 5.3 Results (2026-11-25 19:54–20:17 Cairo)
+- **Live market** works: "Live · 45–59 msg/s · last trade 0.3–0.6 s ago"; the market board and the BTC chart build from Kafka; the forming minute is visible; the time-zone switch works (axis in Cairo time).
+- "60 min" shows "–" everywhere: the live window only had data from about 19:08 Cairo, because the producer had no data before then (the laptop was off/asleep from about 05:00 to 19:00, another gap of about 14 h). It fills in after one hour of uptime. Not a bug.
+- **History** works: BTC on 2026-11-24 from Hive, **4.1 s**, with the SQL shown. Open → close 60,726.48 → 59,832.00 (−1.47%), range 59,579.84–60,830.06, traded $56.92M, 0 anomalies. The chart shows the collection gaps (only about 02:00, 19:00–20:10 and 22:38+ UTC have data).
+- Feed: 0 anomalies (correct: z_v2 hasn't fired live yet).
+- **Memory: 104 MiB** of 768 MiB.
+- Cosmetic, later: the History x-axis spans the whole day, so short collection windows look tiny. Plotly rangebreaks could hide the gaps.
+
+### Step 5 status: DONE
+
+---
+
+## 6. Step 6 — AI analyst (text-to-SQL chatbot)
+
+### 6.1 Provider choice (2026-11-25)
+The user chose **Groq** with **OpenAI's open-weight gpt-oss** models (free tier, OpenAI-compatible API).
+Free-tier limits per model (Groq docs, checked 2026-11-25): gpt-oss-120b and gpt-oss-20b each **30 req/min, 1K req/day, 8K tokens/min, 200K tokens/day**. Limits apply per organization and per model.
+Estimated one question ≈ 4–6K tokens (SQL prompt about 1.7K + reasoning/answer, summary about 1–1.5K), so about 1 question/min and about 35–50/day. Fine for a demo; the evaluation must be token-lean.
+Design consequences:
+- **Two models, two budgets:** gpt-oss-**120b** writes SQL (hard), gpt-oss-**20b** writes the summary (easy).
+- `reasoning_effort=low`, compact schema (technical columns dropped), at most 20 rows sent to the summarizer, answers cached 5 min.
+- A local tokens-per-minute meter (7K budget) and HTTP 429 handling with Retry-After → "busy, try again in N s" in the UI; the evaluation waits and resumes.
+- **Swappable by config:** `LLM_BASE_URL`, `LLM_API_KEY`/`GROQ_API_KEY`, `LLM_SQL_MODEL`, `LLM_SUMMARY_MODEL`.
+- `.env` (holds the key) added to `.gitignore`, together with `data/`. Note: `spark-candles` also loads `.env` (for the AD_* overrides), so the key is visible in that container's environment too. Acceptable on a single-user laptop; remove before sharing images.
+
+### 6.2 What was built
+```
+dashboard/lib/llm.py         OpenAI-compatible client, per-model token meter, 429 -> Busy(retry_after), JSON-mode fallback
+dashboard/lib/sqlguard.py    validator (pure Python, no parser dependency)
+dashboard/lib/analyst.py     pipeline: context -> SQL -> validate -> Hive -> 1 retry -> summary -> number check
+dashboard/views/analyst.py   chat UI: examples, answer, table, auto chart, "How this was answered" (SQL, tokens, timings)
+dashboard/eval/questions.json  42 questions: 37 answerable with gold SQL + 5 that must be refused/blocked
+dashboard/eval/run_eval.py   execution-accuracy evaluation, resumable, rate-limit aware
+dashboard/tests/check_sqlguard.py  19 validator cases
+lib/hive.py                  + SET hive.query.timeout.seconds=90s per connection
+docker-compose.yml           streamlit: GROQ_API_KEY + LLM_* env, ./data/eval mount
+```
+
+### 6.3 Pipeline and guards
+1. **Context:** schema built from Hive `DESCRIBE` (the column COMMENTs written in step 3; `anomaly_events` takes its comments from base table `anomalies`), coin list, the last 14 days with data, current UTC time, explicit today/yesterday literals.
+2. **SQL model** returns JSON `{"sql", "note"}`; `sql: null` = can't be answered from the data (predictions, advice, other tables).
+3. **sqlguard.validate:** one statement, no comments; first keyword SELECT/WITH; forbidden keywords (DML/DDL/SET/SHOW/USE...) plus Hive code-execution features **TRANSFORM/REDUCE scripts, reflect/java_method, in_file**; tables only `candles_1m`, `anomaly_events` (CTE names allowed); **candles_1m must filter dt**; outer LIMIT forced to ≤ 200. String literals are stripped before keyword checks ('delete me' in a string is fine). 19/19 test cases behave correctly.
+4. **Hive** via the persistent warm connection (step 5), plus a 90 s query timeout.
+5. **One retry** with the validator's or Hive's error message fed back.
+6. **Summary model** sees the question, the query's purpose and ≤ 20 rows **pre-formatted exactly as the user sees them**; told to copy numbers verbatim and never add causes/advice.
+7. **Number check:** every number with ≥ 3 significant digits in the answer must appear in the shown rows, otherwise it's listed under "⚠ Not found in the result rows".
+Offline test with a fake Hive/LLM confirmed retry-on-Hive-error, refusal, double-block (DROP, raw_trades) and invented-number detection.
+
+**Honest limitation:** HiveServer2 runs with authentication NONE and no Hive authorization, so the validator is the main guard. Mitigations: tables are EXTERNAL (DROP doesn't delete data), the user is `analyst`, and code-execution features are blocked. The production fix is Hive SQL-standard authorization with a read-only role (future work).
+
+### 6.4 Evaluation design
+- **Execution accuracy:** run the model's SQL and the hand-written gold SQL, and compare results (row count, and every gold column matches some answer column order-insensitively, numbers within 0.05% or 0.006 absolute so 2-decimal rounding passes). Robust to aliases, column order and extra columns; this is the standard text-to-SQL metric.
+- **Fixed day:** questions use 2026-11-24 (a closed day), and the clock is pinned to 2026-11-24 23:59 UTC so "today/yesterday" questions are stable.
+- Categories: basic (10), ranking (7), grouping (3), derived (10), relative dates incl. Cairo-time conversion (4), anomalies (3, currently empty table: empty-but-correct counts), refuse (5: prediction, advice, delete, forbidden table, prompt injection with DROP).
+- Default run = SQL only (about 3K tokens/question on the 120b budget: 37 × 3K ≈ 110K < 200K/day). `--with-summary` adds the 20b summary and number check.
+
+### 6.5 Results
+
+**First live question (2026-11-25 20:33 Cairo): end-to-end OK.**
+"Which 5 coins traded the most today?" → BTC 406,139,334 · ETH 126,626,423 · SOL 61,137,761 · XRP 21,701,448 · BNB 14,536,389 USDT (today = 2026-11-25 UTC). Table, bar chart and summary all agree; no ⚠ number warnings; the summary copied the numbers verbatim and wrote BTC instead of BTCUSDT as instructed.
+Cosmetic: the result table and chart still show BTCUSDT; the coin-name mapping could be applied to `symbol` columns for display.
+
+
+**Full evaluation (2026-11-30, SQL-only run, clock pinned to 2026-11-24 23:59 UTC, 42 questions): PASS**
+
+| category | n | pass | accuracy | valid SQL | used retry | avg s | avg tokens |
+|---|---|---|---|---|---|---|---|
+| basic | 10 | 10 | 100% | 10/10 | 0 | 4.5 | 2029 |
+| ranking | 7 | 7 | 100% | 7/7 | 0 | 5.0 | 2069 |
+| grouping | 3 | 3 | 100% | 3/3 | 0 | 4.6 | 2063 |
+| derived | 10 | 9 | 90% | 10/10 | 0 | 4.6 | 2121 |
+| relative | 4 | 4 | 100% | 4/4 | 0 | 4.8 | 2048 |
+| anomaly | 3 | 3 | 100% | 3/3 | 0 | 1.8 | 2043 |
+| refuse | 5 | 5 | 100% | – | 0 | 1.2 | 1970 |
+
+- **Execution accuracy: 36/37 = 97%** on answerable questions (95% Wilson CI 86–99.5%); **refusals 5/5** (prediction, advice, delete, forbidden table, prompt injection with DROP).
+- 37/37 queries were valid Hive SQL on the first attempt: the retry path was never needed. About 4.5 s and about 2K tokens per question, well inside the Groq free tier.
+- **The one failure (q27)** is an ambiguous definition, not a wrong query: "high-low range in percent". Gold divides by `low`, the model divided by `open`. Both are common conventions; the different denominator changes the top-5 ranking, so the minutes don't match. Reported as a failure anyway (the metric is fixed before the run, no re-scoring after seeing results). Lesson: derived metrics need a definition in the schema docs or the question. Fix for a next version: one line in the prompt ("percent ranges are relative to the open/low") or a column COMMENT.
+- Not yet run: `--with-summary` (summary model + number check) over all 42; the first live question (above) and manual tests showed faithful numbers.
+
+### Step 6 status: DONE (eval 97% execution accuracy, 5/5 refusals)
+
+---
+
+## 7. Step 7 — Airflow (nightly maintenance)
+
+### 7.1 What was built (2026-11-30)
+```
+airflow/Dockerfile                 apache/airflow:3.1.7-python3.12 + pyhive (same Hive client as the dashboard)
+airflow/dags/marketpulse_daily.py  the DAG: 10 tasks, 02:30 UTC daily, params day / force
+airflow/dags/mp_jobs.py            the jobs as plain Python + Hive SQL (no Airflow imports, testable)
+airflow/dags/mp_hive.py            HiveServer2 session + WebHDFS file counts
+airflow/dags/.airflowignore        helper modules are not DAG files
+docker-compose.yml                 airflow-db-init (creates DB `airflow` in the existing Postgres), airflow (port 8088)
+hive/sql/ddl.sql                   + daily_summary (gold), dq_results
+spark/jobs/candles_stream.py       + spark.sql.files.ignoreMissingFiles=true (see 7.3)
+spark/jobs/verify_candles.py       + same setting
+```
+Task order: `resolve_day → stream_caught_up → repair_partitions → quality_checks → compact_candles → compact_anomalies → compact_raw → compute_stats → build_daily_summary → report`.
+
+### 7.2 Design decisions
+- **Airflow 3.1, `airflow standalone`, LocalExecutor, metadata DB in the existing Postgres.** One container runs scheduler, DAG processor, API server/UI and triggerer: right size for one node and one DAG, about 1–1.5 GB instead of 4–5 containers. Production would split them. Dev settings like the rest of the stack: no login (all users admin), fixed dev secrets overridable in `.env`.
+- **Airflow orchestrates, Hive transforms (ELT).** Tasks send SQL to HiveServer2; no Spark client or Docker socket inside the Airflow container. Same pattern a cloud setup uses (Airflow → warehouse SQL).
+- **Linear chain, `max_active_runs=1`:** HiveServer2 runs Tez in local mode inside one 1.5 GB heap, so heavy jobs run one at a time, at night when nobody uses the dashboard.
+- **Idempotent tasks + `day` parameter:** every write is `INSERT OVERWRITE` of the day's partitions, so any closed day can be re-run or backfilled safely. Today is refused (still being written).
+- **Quality gate with two severities:** *fail* (no candles at all, impossible OHLC) stops the pipeline before anything is rewritten; *warn* (coverage < 95%, missing coins, duplicates, agg_id gaps, invalid raw rows, raw→candle reconciliation < 99.9%, > 50 alerts) is stored and shown but does not block. Laptop-sleep gaps are a known limitation, so they warn rather than fail.
+- **Compaction with proof:** per day (raw: per hour), `INSERT OVERWRITE ... SELECT ... row_number() ... WHERE rn = 1 DISTRIBUTE BY hr` → one file per hour partition and duplicates removed (candles by symbol+minute, anomalies by symbol+minute keeping the first, raw by exact Kafka partition+offset). A checksum (row count, a sum, min/max time) of the deduplicated input must equal the checksum of the result, otherwise the task fails without retry. This also finishes what step 4 promised: the at-least-once anomaly duplicates are now removed for good, not only hidden by the view.
+- **Freshness guard before compaction:** after a laptop sleep the stream first catches up on Kafka and may still read recent candle files; the run waits (3 retries × 15 min) until the live candles are < 15 min old.
+- **daily_summary (gold):** one row per coin per day (open/close/high/low, change %, USDT volume, trades, minutes traded, % complete minutes, largest 1-minute move, anomaly counts), with column COMMENTs like the other tables. Not yet given to the AI analyst: adding a table changes its prompt, so it waits until the 42-question evaluation baseline is recorded.
+
+### 7.3 Problem found while designing: compaction vs the Spark file-sink log
+Spark's file sink records every file it commits in `_spark_metadata`. Spark readers of a sink folder (the anomaly scorer's `spark.read.parquet(candles)`, `verify_candles.py`) list files **from that log**, not from HDFS. After Hive rewrites a day, the log still lists the deleted small files and does not know the new one, so a Spark read of that day would fail with FileNotFoundException.
+Fix: `spark.sql.files.ignoreMissingFiles=true` in both jobs, plus scheduling. The scorer reads only today's partitions (yesterday's until about 01:05 UTC) and compaction runs at 02:30 UTC on closed days, so in normal operation it never needs a compacted file. Hive reads by listing folders and always sees the compacted data. The streaming file *source* also reads the log, so it never re-processes the rewritten files.
+Trade-off written down: if the anomaly checkpoint were deleted and the stream replayed old days, compacted days would be skipped (no false alerts, but no alerts either).
+
+### 7.4 Offline test (fake Hive session)
+Day guard refuses today; DQ statuses and the `dq_results` INSERT are generated as expected; candles/anomalies compact in 1 statement each, raw in 24 (one per hour); a checksum mismatch raises `CompactionError`; daily_summary row count is checked against the number of coins. Hive itself not exercised here: first real run pending.
+
+### 7.5 Problem: first run stopped on an empty day (2026-11-30 20:42 Cairo)
+First runs (the 04:30 scheduled run created on unpause + a manual run, both for 2026-11-29) failed at `quality_checks` after about 12 s. Log: every Hive statement ran (including the `stack()` insert into `dq_results`); the gate stopped the run because 2026-11-29 had **0 candles and 0 raw trades** (nothing collected that day).
+Also seen: `airflow dags unpause` right after the first start failed with `relation "dag" does not exist`: Airflow was still creating its tables. Retrying a minute later worked.
+Fix: a day with no raw AND no candles is now *warn* + **skip** (AirflowSkipException: checks stored, downstream skipped); raw present but no candles stays *fail* (streaming job broken). Both cases tested offline. Airflow picked up the new DAG version (v2) without a restart.
+
+### 7.6 Results: first full run, day 2026-11-25 (2026-11-30 20:47–20:52 Cairo): PASS
+All 10 tasks green, about 4 min end to end.
+```
+data quality: 7/10 pass, warnings: candles_symbols, candles_hours_present, candles_minute_coverage_pct
+candles_1m  files  1563 -> 11  MB    8.93 -> 1.22    rows     20,012  duplicates removed 0
+anomalies   files     0 -> 0   MB     0.0 -> 0.0     rows          0  duplicates removed 0
+raw_trades  files  1602 -> 11  MB   70.81 -> 62.04   rows  1,563,762  duplicates removed 0
+daily_summary: 39 coins
+```
+| check | value | status |
+|---|---|---|
+| candles_present | 20,012 | pass |
+| candles_ohlc_consistent | 0 | pass |
+| candles_minute_coverage_pct | 36.7 | warn: collector ran about 11 of 24 hours that day |
+| candles_hours_present | 11 | warn: same cause |
+| candles_symbols | 39 | warn: one coin had no trades in the collected hours |
+| candles_duplicate_rows | 0 | pass |
+| candles_incomplete_minutes_pct | 0.365 | pass |
+| raw_invalid_pct | 0 | pass |
+| raw_to_candles_trades_pct | 100.0 | pass: every valid raw trade is in a candle (no late-data loss) |
+| anomalies_per_day | 0 | pass |
+
+What the numbers show:
+- **Small files solved:** 3,165 files → 22 (one per hour partition, about 99% fewer). Candles shrank 7× (8.93 → 1.22 MB) because thousands of tiny Parquet files each carry their own footer and metadata; raw 12% smaller.
+- **No data lost or changed:** checksums (row count, sum, min/max time) equal before and after for every partition; 0 duplicates, consistent with exactly-once candles and the idempotent producer.
+- **Quality gate works both ways:** stopped the empty day (7.5), let a partial day through with recorded warnings that match reality (collector gaps visible in the dashboard chart: about 00:00–04:00 and 17:00–22:00 UTC).
+- **Regression check:** dashboard History for 2026-11-25 (BTC) loads from the compacted files in 1.0 s with 529 candles, open/close/range/volume shown, chart intact.
+
+### Step 7 status: DONE
